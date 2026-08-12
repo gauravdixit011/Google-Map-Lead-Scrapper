@@ -35,11 +35,16 @@ class GoogleMapsLeadScraper:
         self.options.add_argument('--disable-dev-shm-usage')
         
         if headless:
-            self.options.add_argument('--headless')
+            # Chrome's new headless mode is much more compatible with modern web apps
+            self.options.add_argument('--headless=new')
+            self.options.add_argument('--window-size=1920,1080')
         
         self.driver = None
         self.leads = []
         self.seen_businesses = set()  # Track unique businesses
+        self._incremental_file = None
+        self._incremental_writer = None
+        self._incremental_fields = ['name', 'email', 'phone', 'website', 'address', 'rating', 'reviews', 'source']
 
     def start_driver(self):
         """Start the Chrome driver"""
@@ -95,32 +100,71 @@ class GoogleMapsLeadScraper:
         """Add a business lead with deduplication"""
         if not business_data:
             return False
-        
+
         # Check if duplicate
         if self.is_duplicate(business_data):
             logger.debug(f"Skipping duplicate: {business_data.get('name', 'Unknown')}")
             return False
-        
+
         # Add to leads
         self.leads.append(business_data)
-        
+
         # Add to seen set
         business_key = self.get_business_key(business_data)
         if business_key:
             self.seen_businesses.add(business_key)
-        
+
+        # Persist immediately so a mid-run crash doesn't lose the batch.
+        if self._incremental_writer is not None:
+            try:
+                self._incremental_writer.writerow(business_data)
+                self._incremental_file.flush()
+            except Exception as e:
+                logger.warning(f"Incremental write failed: {e}")
+
         return True
 
-    def search_businesses(self, search_query, location, max_results=50):
+    def _open_incremental_csv(self, path):
+        """Open a CSV for incremental writes; header written once."""
+        try:
+            self._incremental_file = open(path, 'w', newline='', encoding='utf-8')
+            self._incremental_writer = csv.DictWriter(
+                self._incremental_file,
+                fieldnames=self._incremental_fields,
+                extrasaction='ignore'
+            )
+            self._incremental_writer.writeheader()
+            self._incremental_file.flush()
+            logger.info(f"Incremental CSV opened: {path}")
+        except Exception as e:
+            logger.error(f"Could not open incremental CSV {path}: {e}")
+            self._incremental_file = None
+            self._incremental_writer = None
+
+    def _close_incremental_csv(self):
+        if self._incremental_file is not None:
+            try:
+                self._incremental_file.close()
+            except Exception:
+                pass
+        self._incremental_file = None
+        self._incremental_writer = None
+
+    def search_businesses(self, search_query, location, max_results=50, incremental_csv=None):
         """
-        Search for businesses on Google Maps with deduplication
+        Search for businesses on Google Maps with deduplication.
+        If incremental_csv is a path, each new lead is appended and flushed
+        as soon as it's extracted, so a browser crash keeps the partial batch.
         """
         self.start_driver()
-        
+
         # Clear previous data
         self.leads = []
         self.seen_businesses = set()
-        
+
+        if incremental_csv:
+            self._open_incremental_csv(incremental_csv)
+
         # Construct search URL
         search_url = f"https://www.google.com/maps/search/{search_query}+{location}/"
         
@@ -140,43 +184,60 @@ class GoogleMapsLeadScraper:
             except Exception as e:
                 logger.info("No cookie consent needed or already accepted")
             
-            # Try different methods to find and interact with results
-            businesses = self._find_and_extract_businesses(max_results)
-            
-            if not businesses:
-                logger.warning("No businesses found with primary method, trying alternative approach...")
-                businesses = self._alternative_search_method(search_query, location, max_results)
-            
-            logger.info(f"Total businesses extracted before deduplication: {len(businesses)}")
-            
-            # Process each business with deduplication
-            processed_count = 0
-            for index, business_data in enumerate(businesses[:max_results]):
-                try:
-                    if isinstance(business_data, dict):
-                        # It's already a dict, process it directly
-                        if self.add_lead(business_data):
-                            processed_count += 1
-                            logger.info(f"Added lead {processed_count}: {business_data.get('name', 'Unknown')}")
-                    else:
-                        # It's an element, extract details
-                        lead_data = self._extract_business_details(business_data)
+            # Wait for feed, scroll to load listings, then iterate by index
+            # (re-finding cards each pass so clicks don't leave us with stale refs)
+            try:
+                WebDriverWait(self.driver, 15).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, '[role="feed"], div[role="main"]'))
+                )
+            except TimeoutException:
+                logger.warning("Timeout waiting for results feed")
+
+            self._scroll_results()
+
+            # Strict selector: only real listing anchors (link to /maps/place/…)
+            card_selector = 'a.hfpxzc[href*="/maps/place/"]'
+
+            # Collect every card's (href, aria-label) up front. Clicking a card
+            # replaces the feed with the details panel and destroys the rest of
+            # the list, so we can't just iterate-and-click.
+            cards_snapshot = []
+            for card in self.driver.find_elements(By.CSS_SELECTOR, card_selector):
+                href = card.get_attribute('href')
+                name = card.get_attribute('aria-label') or 'Unknown'
+                if href:
+                    cards_snapshot.append((href, name))
+            logger.info(f"Found {len(cards_snapshot)} listing cards on the page")
+
+            if not cards_snapshot:
+                logger.warning("No cards found with primary method, trying alternative approach...")
+                for business_data in self._alternative_search_method(search_query, location, max_results):
+                    if self.add_lead(business_data):
+                        logger.info(f"Added lead: {business_data.get('name', 'Unknown')}")
+            else:
+                processed_count = 0
+                for index, (place_url, card_name) in enumerate(cards_snapshot[:max_results]):
+                    try:
+                        # Navigate directly to the place URL — each business
+                        # is its own fresh page, no shared DOM state.
+                        self.driver.get(place_url)
+                        lead_data = self._extract_business_details_from_panel(card_name)
                         if lead_data and self.add_lead(lead_data):
                             processed_count += 1
                             logger.info(f"Added lead {processed_count}: {lead_data.get('name', 'Unknown')}")
-                    
-                    self.random_delay()
-                except Exception as e:
-                    logger.error(f"Error processing business {index}: {e}")
-                    continue
-                    
-            logger.info(f"Unique businesses scraped: {len(self.leads)} (from {len(businesses)} total)")
+                        self.random_delay()
+                    except Exception as e:
+                        logger.error(f"Error processing card {index} ({card_name}): {e}")
+                        continue
+
+                logger.info(f"Unique businesses scraped: {len(self.leads)} (from {len(cards_snapshot)} cards seen)")
                     
         except Exception as e:
             logger.error(f"Error in search_businesses: {e}")
         finally:
             self.close_driver()
-        
+            self._close_incremental_csv()
+
         return self.leads
 
     def _find_and_extract_businesses(self, max_results):
@@ -343,6 +404,100 @@ class GoogleMapsLeadScraper:
                     
         except Exception as e:
             logger.warning(f"Error during scrolling: {e}")
+
+    def _extract_business_details_from_panel(self, fallback_name):
+        """Read fields from the currently-open Google Maps details panel."""
+        try:
+            # Wait for a real business heading (skip the "Results" list header if present).
+            try:
+                WebDriverWait(self.driver, 12).until(
+                    lambda d: any(
+                        h.text.strip() and h.text.strip() != 'Results'
+                        for h in d.find_elements(By.CSS_SELECTOR, 'div[role="main"] h1')
+                    )
+                )
+            except TimeoutException:
+                logger.debug(f"Business heading did not render for '{fallback_name}'")
+                return None
+
+            time.sleep(0.5)  # let phone/website buttons finish rendering
+            panel = self.driver.find_element(By.CSS_SELECTOR, 'div[role="main"]')
+
+            def _panel_attr(selector, attr):
+                try:
+                    return panel.find_element(By.CSS_SELECTOR, selector).get_attribute(attr)
+                except NoSuchElementException:
+                    return None
+
+            def _panel_text(selector):
+                try:
+                    return panel.find_element(By.CSS_SELECTOR, selector).text.strip()
+                except NoSuchElementException:
+                    return None
+
+            # Skip the "Results" heading (list view) and take the first real h1.
+            name = fallback_name or 'Unknown'
+            for h in panel.find_elements(By.CSS_SELECTOR, 'h1'):
+                text = (h.text or '').strip()
+                if text and text != 'Results':
+                    name = text
+                    break
+
+            # Phone: Maps renders a button with data-item-id="phone:tel:+91..."
+            phone = 'N/A'
+            phone_id = _panel_attr('button[data-item-id^="phone"]', 'data-item-id')
+            if phone_id and ':' in phone_id:
+                phone = phone_id.split(':')[-1]
+            else:
+                phone_label = _panel_attr('button[aria-label^="Phone"]', 'aria-label')
+                if phone_label:
+                    match = re.search(r'[\+\d][\d\s\-\(\)]{7,}', phone_label)
+                    if match:
+                        phone = re.sub(r'[^\d\+]', '', match.group(0))
+
+            # Website: anchor with data-item-id="authority" holds the outbound URL
+            website = _panel_attr('a[data-item-id="authority"]', 'href') or 'N/A'
+
+            # Address: button with data-item-id="address"
+            address = 'N/A'
+            address_label = _panel_attr('button[data-item-id="address"]', 'aria-label')
+            if address_label:
+                address = re.sub(r'^Address:\s*', '', address_label).strip()
+
+            # Rating + review count from the header row
+            rating = 'N/A'
+            reviews = 'N/A'
+            try:
+                rating_el = panel.find_element(By.CSS_SELECTOR, 'div.F7nice span[aria-hidden="true"]')
+                rating = rating_el.text.strip() or 'N/A'
+            except NoSuchElementException:
+                pass
+            try:
+                reviews_el = panel.find_element(By.CSS_SELECTOR, 'div.F7nice span[aria-label*="review"]')
+                reviews = re.sub(r'[^\d]', '', reviews_el.text) or 'N/A'
+            except NoSuchElementException:
+                pass
+
+            # Email: only try the business website (Maps itself never shows one)
+            email = 'N/A'
+            if website != 'N/A':
+                found = self._extract_email_from_website(website)
+                if found:
+                    email = found
+
+            return {
+                'name': name,
+                'email': email,
+                'phone': phone,
+                'website': website,
+                'address': address,
+                'rating': rating,
+                'reviews': reviews,
+                'source': 'Google Maps'
+            }
+        except Exception as e:
+            logger.error(f"Error extracting from panel: {e}")
+            return None
 
     def _extract_business_details(self, business_element):
         """Extract detailed information from a business listing"""
@@ -615,7 +770,10 @@ if __name__ == "__main__":
         max_results = 20
         
         logger.info(f"Searching for {search_query} in {location}")
-        leads = scraper.search_businesses(search_query, location, max_results)
+        leads = scraper.search_businesses(
+            search_query, location, max_results,
+            incremental_csv='business_leads_incremental.csv',
+        )
         
         # Save unique leads only
         if leads:
